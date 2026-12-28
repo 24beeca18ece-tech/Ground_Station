@@ -51,7 +51,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -70,7 +70,7 @@ from tile_fetcher import (TileError, TileFetcher, TileResult,
 from map_basemap import (ImageOverlay, VectorPack, draw_graticule,
                           draw_north_arrow, draw_range_rings,
                           load_image_overlay, load_vector_pack)
-from track_store import (TrackStore, Track, TrackPoint, bearing_deg,
+from track_store import (TrackStore, Track, bearing_deg,
                          haversine_m)
 
 # --- palette, matched to the rest of the application ------------------------

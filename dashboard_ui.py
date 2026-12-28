@@ -26,13 +26,12 @@ bursts" requirement without the event loop falling behind.
 
 from __future__ import annotations
 
-import bisect
 import math
 import os
 import time
 from collections import deque
 from datetime import datetime
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyqtgraph as pg
@@ -76,10 +75,8 @@ from serial_worker import RawCsvClock, SerialWorker, list_serial_ports
 from session_summary_widget import SessionSummaryWidget
 from telemetry_packet import (
     FSM_COLORS,
-    build_frame,
     FSM_STATES,
     PAYLOAD_CANSAT,
-    PAYLOAD_GENERIC,
     PAYLOAD_ROCKET,
     RECOVERY_STAGE_COLORS,
     RECOVERY_STAGES,

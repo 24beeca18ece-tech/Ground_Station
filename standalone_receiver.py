@@ -454,8 +454,8 @@ def run(port: str, baud: int, log_dir: str):
     parser = XBeeFrameParser(on_xbee_frame)
 
     print(f"\n{C_OK}╔══════════════════════════════════════════════════════╗")
-    print(  f"║  2025ASI001 Standalone Receiver                      ║")
-    print(  f"║  p=PING  e=EJECT  a=TX-START  b=TX-STOP  q=quit     ║")
+    print(  "║  2025ASI001 Standalone Receiver                      ║")
+    print(  "║  p=PING  e=EJECT  a=TX-START  b=TX-STOP  q=quit     ║")
     print(  f"╚══════════════════════════════════════════════════════╝{C_RESET}\n")
 
     while True:

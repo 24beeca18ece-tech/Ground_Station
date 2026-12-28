@@ -29,7 +29,6 @@ of each kind.
 
 from __future__ import annotations
 
-import email.utils
 import hashlib
 import http.client
 import os
@@ -40,8 +39,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, List, Optional, Tuple
 
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 

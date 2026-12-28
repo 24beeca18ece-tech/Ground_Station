@@ -34,7 +34,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from kml_export import build_kml, kml_filename  # noqa: E402
 from track_store import TrackStore  # noqa: E402
-from telemetry_packet import CSV_HEADER  # noqa: E402
 
 
 class _Row:

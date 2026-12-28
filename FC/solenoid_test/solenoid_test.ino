@@ -1,4 +1,4 @@
-// Solenoid hardware test — pins 22 and 23 held HIGH permanently.
+// Solenoid hardware test — pin 22 (drogue) held HIGH, pin 23 (main) held LOW.
 // Upload this to verify the D4184 modules and solenoid wiring
 // before using the full FC firmware.
 

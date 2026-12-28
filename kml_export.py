@@ -43,7 +43,7 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from track_store import Track, TrackPoint, DEFAULT_JUMP_M, DEFAULT_JUMP_WINDOW_S
 

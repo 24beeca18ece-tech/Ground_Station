@@ -417,6 +417,19 @@ thread), `dashboard_ui.py` (window and widgets), `packet_sim.py` (test source),
 `map_window.py` (slippy map), `kml_export.py` (KML builder),
 `tools/fetch_tiles.py` and `tools/csv_to_kml.py`.
 
+## Flight firmware (Teensy 4.1)
+
+| Sketch | What it is |
+|---|---|
+| `V1Rocket/V1Rocket.ino` | The current rocket firmware: drogue solenoid only. |
+| `FC/FC.ino` | The earlier version, with drogue and main solenoids. |
+| `FC/FC_basic.ino` | A cut-down version without LoRa or resume after a reset. |
+| `FC/solenoid_test/` | Bench test for the solenoid wiring only. |
+
+The XBee addresses are at the top of each sketch. **Check them against the
+radios (`SH` and `SL` in XCTU) before flying: the sketches do not agree.**
+Wiring and power notes are in `docs/Rocket_Wiring_and_Radio_Notes.md`.
+
 ## Tests
 
 ```bash

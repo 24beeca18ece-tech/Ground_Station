@@ -9,8 +9,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import Normalize
-from matplotlib.cm import ScalarMappable
 import matplotlib.gridspec as gridspec
 
 CSV_PATH = sys.argv[1] if len(sys.argv) > 1 else (
