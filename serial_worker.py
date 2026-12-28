@@ -127,11 +127,9 @@ API_TX_REQUEST = 0x10
 #: 64-bit broadcast address, and the 16-bit "unknown/broadcast" value.
 API_ADDR64_BROADCAST = b"\x00\x00\x00\x00\x00\x00\xff\xff"
 API_ADDR16_UNKNOWN = b"\xff\xfe"
-#: Flight computer XBee 64-bit MAC (ATSH+ATSL = 0013A200428DCA31).
-#: Using unicast instead of broadcast gives a real MAC-layer ACK so
-#: "delivered" in the TX Status actually confirms the FC received it.
-API_ADDR64_FC = b"\x00\x13\xa2\x00\x42\x8d\xca\x31"
-#: Delivery status byte of an 0x8B frame; 0x00 means the radio got an ack.
+#: Delivery status byte of an 0x8B frame. For a unicast, 0x00 means the far
+#: radio acknowledged. Commands here are BROADCAST, which is never acknowledged,
+#: so 0x00 only means that our own radio put the frame on the air.
 API_TX_STATUS_OK = 0x00
 
 #: RX ring buffer capacity in bytes.  ~64 full frames; the link runs at 20 Hz so
@@ -157,6 +155,31 @@ def list_serial_ports() -> List[Tuple[str, str]]:
         return []
     ports.sort(key=lambda item: item[0])
     return ports
+
+
+class RawCsvClock:
+    """Start time shared by every worker that reads the same raw-CSV vehicle.
+
+    That format carries no mission time, so it is counted from the first record.
+    Two radios each counting from their *own* first record would disagree by
+    however far apart those were, and the merged stream would jump back and
+    forth by that much on every packet.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._epoch: Optional[float] = None
+
+    def epoch(self) -> float:
+        """The shared start time, set by whichever radio asks first."""
+        with self._lock:
+            if self._epoch is None:
+                self._epoch = time.time()
+            return self._epoch
+
+    def reset(self) -> None:
+        with self._lock:
+            self._epoch = None
 
 
 class RingBuffer:
@@ -492,7 +515,8 @@ class SerialWorker(QThread):
     #: ``(frame_id, delivery_status)`` from an 0x8B Transmit Status frame.
     transmit_status = pyqtSignal(int, int)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None,
+                 raw_csv_clock: Optional[RawCsvClock] = None) -> None:
         super().__init__(parent)
 
         # --- state shared with the GUI thread, guarded by _lock -------------
@@ -526,12 +550,16 @@ class SerialWorker(QThread):
         #: the worker. pyserial must only ever be touched from the worker, so a
         #: command cannot be written directly from the button handler.
         self._tx_queue: List[Tuple[bytes, str]] = []
+        #: True only while the port is really open. ``_want_connected`` stays
+        #: True through a dropout, so it cannot decide whether to accept a
+        #: command. Guarded by _lock together with _tx_queue.
+        self._link_open = False
         #: Rolling API frame_id, 1-255 (0 means "no status frame please").
         self._next_frame_id = 1
 
-        #: Epoch the raw-CSV mission clock counts from (set on first record,
-        #: because that format carries no mission time of its own).
-        self._raw_csv_epoch: Optional[float] = None
+        #: Mission clock for raw-CSV mode; pass one instance to every worker
+        #: that listens to the same vehicle.
+        self._raw_csv_clock = raw_csv_clock or RawCsvClock()
 
     # ------------------------------------------------------------------
     # API called from the GUI thread
@@ -554,10 +582,14 @@ class SerialWorker(QThread):
         detected -- it is a bench-test aid, not a flight configuration.
         """
         with self._lock:
+            changed = self._raw_csv_mode != bool(enabled)
             self._raw_csv_mode = bool(enabled)
             if team_id:
                 self._raw_csv_team_id = team_id
-        self._raw_csv_epoch = None
+        if changed and not enabled:
+            # Not on enable: the second radio connecting must not restart the
+            # clock that the first one is already using.
+            self._raw_csv_clock.reset()
 
     def send_command(self, payload: bytes, description: str = "") -> bool:
         """Queue *payload* for transmission as an XBee 0x10 Transmit Request.
@@ -566,8 +598,11 @@ class SerialWorker(QThread):
         arithmetic) but written by the worker thread, because pyserial handles
         must not be shared across threads.
 
-        Returns False immediately if the link is closed, so a caller can report
-        "not sent" rather than silently dropping a command. A True return means
+        Returns False immediately if the port is not open *right now* --
+        including during a dropout that is being retried -- so a caller can
+        report "not sent". A command is never held for a later reconnect: an
+        EJECT that fires minutes after the button was pressed is worse than one
+        that visibly fails. A True return means
         the frame was *queued*; ``command_sent`` reports whether the write
         itself succeeded, and ``transmit_status`` reports whether the radio got
         an acknowledgement from the far end.
@@ -575,7 +610,7 @@ class SerialWorker(QThread):
         if not payload:
             return False
         with self._lock:
-            if not self._want_connected:
+            if not (self._want_connected and self._link_open):
                 return False
             frame_id = self._next_frame_id
             self._next_frame_id = frame_id + 1 if frame_id < 255 else 1
@@ -847,9 +882,6 @@ class SerialWorker(QThread):
             self.total_frames -= 1          # empty payload is not a frame
             return
 
-        if self._raw_csv_epoch is None:
-            self._raw_csv_epoch = time.time()
-
         with self._lock:
             team_id = self._raw_csv_team_id
 
@@ -857,7 +889,7 @@ class SerialWorker(QThread):
             packet = parse_raw_csv(
                 text, team_id,
                 gs_recv_epoch=time.time(),
-                mission_epoch=self._raw_csv_epoch,
+                mission_epoch=self._raw_csv_clock.epoch(),
             )
         except PacketError as exc:
             self.corrupt_packets += 1
@@ -906,6 +938,8 @@ class SerialWorker(QThread):
         self._splitter.reset()
         self._unwrapper.reset()
         self._last_open_error = ""
+        with self._lock:
+            self._link_open = True
         self._announce(True, "Connected to %s @ %d baud" % (port, baud))
         self.log_message.emit("Opened %s at %d baud" % (port, baud))
         return True
@@ -931,8 +965,16 @@ class SerialWorker(QThread):
         except Exception:
             pass
         self._serial = None
+        with self._lock:
+            self._link_open = False
+            unsent, self._tx_queue = self._tx_queue, []
+        for _frame, description in unsent:
+            self.command_sent.emit(
+                False, "%s: link closed before it was sent; discarded"
+                % description)
         self._splitter.reset()
         self._unwrapper.reset()
+        self._unwrapper.last_tx_status = None
         self.log_message.emit("Serial port closed (%s)" % reason)
 
     def _announce(self, connected: bool, message: str) -> None:

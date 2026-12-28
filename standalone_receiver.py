@@ -24,12 +24,16 @@ Usage:
 
 import sys
 import os
+import re
 import time
-import struct
-import select
+import queue
+import threading
 import argparse
 import datetime
 import csv as _csv
+
+import serial
+import serial.tools.list_ports
 
 # ── optional colour output ───────────────────────────────────────────────────
 try:
@@ -50,6 +54,9 @@ WATCHDOG_S     = 10      # seconds of silence before auto-PING
 RECONNECT_S    = 2       # seconds to wait before retrying a dead port
 READ_TIMEOUT   = 0.05    # serial read timeout (s) — keeps the loop snappy
 MAX_FRAME_LEN  = 300     # drop any frame claiming to be longer than this
+
+#: One complete telemetry sentence. A '$' inside means the first was cut short.
+SENTENCE = re.compile(rb"\$[^$*]*\*[0-9A-Fa-f]{2}")
 
 XBEE_BROADCAST = b"\x00\x00\x00\x00\x00\x00\xff\xff"
 
@@ -133,12 +140,14 @@ class XBeeFrameParser:
             if len(self._buf) >= self._length:
                 self._state = 4
         elif s == 4:
+            # Taken before _reset(), which clears both.
+            frame, csum = bytes(self._buf), self._csum
             self._reset()
-            if (self._csum + b) & 0xFF != 0xFF:
+            if (csum + b) & 0xFF != 0xFF:
                 self.bad_checksums += 1
                 return
             self.good_frames += 1
-            self._on_frame(bytes(self._buf))
+            self._on_frame(frame)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -241,7 +250,6 @@ FSM_NAMES = {
 # ═══════════════════════════════════════════════════════════════════════════
 
 def find_xbee_port() -> str | None:
-    import serial.tools.list_ports
     candidates = list(serial.tools.list_ports.comports())
     # prefer anything mentioning XBee / FTDI / CH340 / CP210x
     keywords = ["xbee", "ftdi", "ch340", "cp210", "usb serial", "uart"]
@@ -323,24 +331,31 @@ def run(port: str, baud: int, log_dir: str):
         return fid
 
     pkt_count     = 0
-    bad_checksums = 0
     last_pkt_time = time.time()
     silent_pings  = 0    # consecutive watchdog PINGs with no response
     ser           = None
 
-    # ── keyboard input (non-blocking on stdin) ───────────────────────────
-    pending_cmd = [None]
+    # ── keyboard input ───────────────────────────────────────────────────
+    # A thread, because select() does not accept stdin on Windows.
+    typed: "queue.Queue[str]" = queue.Queue()
 
-    def check_keyboard():
-        """Non-blocking stdin check. Works on Unix; on Windows falls back."""
-        try:
-            r, _, _ = select.select([sys.stdin], [], [], 0)
-            if r:
-                line = sys.stdin.readline().strip().lower()
-                if line:
-                    pending_cmd[0] = line
-        except Exception:
-            pass  # Windows: select on stdin not supported; skip
+    def read_keyboard():
+        for line in sys.stdin:
+            typed.put(line.strip().lower())
+
+    threading.Thread(target=read_keyboard, daemon=True).start()
+
+    def discard_keyboard():
+        """Drop commands typed while disconnected; only quit is honoured.
+
+        They must not go out on reconnect: a late EJECT is dangerous.
+        """
+        while not typed.empty():
+            cmd = typed.get()
+            if cmd in ("q", "quit", "exit"):
+                raise KeyboardInterrupt
+            if cmd:
+                print(f"{C_ERR}  ✗ Not connected — '{cmd}' discarded{C_RESET}")
 
     def send_cmd(payload: bytes, label: str):
         if ser is None or not ser.is_open:
@@ -356,24 +371,29 @@ def run(port: str, baud: int, log_dir: str):
             print(f"{C_ERR}  ✗ Send failed: {e}{C_RESET}")
 
     def handle_keyboard():
-        cmd = pending_cmd[0]
-        if cmd is None:
-            return
-        pending_cmd[0] = None
-        if cmd.startswith("p"):
-            send_cmd(b"PING", "PING")
-        elif cmd.startswith("e"):
-            send_cmd(b"E",    "EJECT")
-        elif cmd.startswith("a"):
-            send_cmd(b"A",    "TX-START")
-        elif cmd.startswith("b"):
-            send_cmd(b"B",    "TX-STOP")
-        elif cmd.startswith("q"):
-            raise KeyboardInterrupt
+        # Whole words only: matching the first letter made "exit" an EJECT.
+        while not typed.empty():
+            cmd = typed.get()
+            if cmd in ("p", "ping"):
+                send_cmd(b"PING", "PING")
+            elif cmd in ("e", "eject"):
+                send_cmd(b"E",    "EJECT")
+            elif cmd == "a":
+                send_cmd(b"A",    "TX-START")
+            elif cmd == "b":
+                send_cmd(b"B",    "TX-STOP")
+            elif cmd in ("q", "quit", "exit"):
+                raise KeyboardInterrupt
+            elif cmd:
+                print(f"{C_WARN}  Unknown command '{cmd}' — use p, e, a, b or q{C_RESET}")
+
+    # Bytes of a telemetry frame that is still arriving: the rocket splits a
+    # long one over several radio packets.
+    partial = bytearray()
 
     # ── XBee frame callback ──────────────────────────────────────────────
     def on_xbee_frame(data: bytes):
-        nonlocal pkt_count, last_pkt_time, silent_pings
+        nonlocal silent_pings
 
         frame_type = data[0] if data else 0
 
@@ -396,6 +416,17 @@ def run(port: str, baud: int, log_dir: str):
 
         if not rf_data:
             return
+
+        partial.extend(rf_data)
+        end = 0
+        for match in SENTENCE.finditer(partial):
+            handle_sentence(match.group(), frame_type)
+            end = match.end()
+        del partial[:end]
+        del partial[:-MAX_FRAME_LEN]
+
+    def handle_sentence(rf_data: bytes, frame_type: int):
+        nonlocal pkt_count, last_pkt_time
 
         # Check for PONG reply
         text = rf_data.decode("ascii", errors="replace")
@@ -442,10 +473,13 @@ def run(port: str, baud: int, log_dir: str):
                 ser.reset_output_buffer()
                 last_pkt_time = time.time()
                 parser._reset()
+                partial.clear()
+                discard_keyboard()
                 print(f"{C_OK}Connected. Listening …{C_RESET}\n")
             except serial.SerialException as e:
                 print(f"{C_ERR}Cannot open {port}: {e} — retrying in {RECONNECT_S}s{C_RESET}")
                 time.sleep(RECONNECT_S)
+                discard_keyboard()
                 continue
 
         # ── read available bytes ─────────────────────────────────────────
@@ -504,7 +538,6 @@ def run(port: str, baud: int, log_dir: str):
                 last_pkt_time = time.time()   # reset so we don't spam
 
         # ── keyboard commands ────────────────────────────────────────────
-        check_keyboard()
         handle_keyboard()
 
 
@@ -518,6 +551,10 @@ def main():
     ap.add_argument("--baud",    default=DEFAULT_BAUD, type=int, help=f"Baud rate (default {DEFAULT_BAUD})")
     ap.add_argument("--log-dir", default="logs",       help="Directory for CSV log files (default: logs/)")
     args = ap.parse_args()
+
+    # Redirected output on Windows is not UTF-8; a symbol it cannot encode must
+    # not stop the receiver.
+    sys.stdout.reconfigure(errors="replace")
 
     port = args.port
     if port is None:
@@ -533,6 +570,10 @@ def main():
         run(port, args.baud, args.log_dir)
     except KeyboardInterrupt:
         print(f"\n{C_WARN}Stopped by user.{C_RESET}")
+        sys.stdout.flush()
+        # The keyboard thread is still blocked on stdin, and a normal exit can
+        # crash waiting for it. Every CSV row is already flushed.
+        os._exit(0)
 
 
 if __name__ == "__main__":

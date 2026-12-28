@@ -65,6 +65,10 @@ constexpr bool ALLOW_STOP_IN_FLIGHT       = false;  // 'B' refused between launc
 const uint8_t XBEE_MAC_RX1[8]             = {0x00, 0x13, 0xA2, 0x00, 0x42, 0xA0, 0x95, 0xF5}; // RX1 (0013A20042A095F5)
 const uint8_t XBEE_MAC_RX2[8]             = {0x00, 0x13, 0xA2, 0x00, 0x42, 0xA0, 0x96, 0x41}; // RX2 (0013A20042A09641)
 
+// An XBee 3 on 802.15.4 refuses more than 116 payload bytes (status 0x74), and
+// some settings lower that. A telemetry frame with a GNSS fix is ~150.
+constexpr size_t XBEE_MAX_PAYLOAD         = 100;
+
 // --- Reyax RYLR998 LoRa Radio Plan (SX1262 Transceiver) ---
 constexpr uint32_t LORA_BAND_HZ           = 867500000UL; // 867.500 MHz (India 865-867 MHz band)
 constexpr uint8_t  LORA_SF                = 10;
@@ -903,9 +907,18 @@ static bool xbeeSendFrame(const uint8_t* destMac, const char* payload, size_t le
 }
 
 // Round-robin telemetry send — odd packetCount → RX1, even → RX2.
+// Sends one telemetry frame to one receiver, in as many radio packets as it
+// needs; the ground station rejoins them between '$' and '*'.
 static bool xbeeSend(uint8_t destIndex, const char* payload, size_t len) {
-  frameIdDest[nextFrameId] = destIndex;  // map before xbeeSendFrame increments nextFrameId
-  return xbeeSendFrame(destIndex == 0 ? XBEE_MAC_RX1 : XBEE_MAC_RX2, payload, len);
+  size_t packets = (len + XBEE_MAX_PAYLOAD - 1) / XBEE_MAX_PAYLOAD;
+  // All or nothing: half a frame is useless.
+  if ((size_t)XBEE_SERIAL.availableForWrite() < len + 18 * packets) { txDropped++; return false; }
+  for (size_t at = 0; at < len; at += XBEE_MAX_PAYLOAD) {
+    size_t n = (len - at < XBEE_MAX_PAYLOAD) ? len - at : XBEE_MAX_PAYLOAD;
+    frameIdDest[nextFrameId] = destIndex; // before xbeeSendFrame advances it
+    if (!xbeeSendFrame(destIndex == 0 ? XBEE_MAC_RX1 : XBEE_MAC_RX2, payload + at, n)) return false;
+  }
+  return len > 0;
 }
 
 static void noteTxStatus(uint8_t id, uint8_t status) {

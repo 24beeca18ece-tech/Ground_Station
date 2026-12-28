@@ -197,14 +197,9 @@ def test_the_reboot_threshold(back, is_reset):
 
 
 # ---------------------------------------------------------------------------
-# Known gaps around a reboot, NOT fixed here (reported). strict=True makes
-# these fail loudly the day they are fixed, so the markers get removed.
+# Reboots the threshold alone cannot see, and what is held at the time.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    "add() discards what _flush_all() returns on a rebase: a packet still "
-    "held when the reboot is seen is counted as released but never handed "
-    "to the caller"))
 def test_a_packet_held_at_the_reboot_still_comes_out():
     merger = PacketMerger()
     clock = Clock()
@@ -216,10 +211,6 @@ def test_a_packet_held_at_the_reboot_still_comes_out():
     assert 100 in [p.packet_count for p, _ in out if p.run == "a"]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "a reboot is only recognised when the count falls by more than "
-    "RESET_BACKWARD (64); a reboot before the old run passed 64 is read as "
-    "late packets and the new run is dropped until it catches up"))
 def test_a_reboot_early_in_the_flight_is_recognised():
     merger = PacketMerger()
     clock = Clock()
@@ -227,3 +218,43 @@ def test_a_reboot_early_in_the_flight_is_recognised():
     settle(merger, clock)
     out = feed(merger, clock, range(1, 21), run="b") + settle(merger, clock)
     assert [p.packet_count for p, _ in out if p.run == "b"] == list(range(1, 21))
+
+
+def test_a_burst_of_late_packets_is_not_an_early_reboot():
+    """RX2 stalls, its counts are given up on, then all of them turn up."""
+    merger = PacketMerger()
+    clock = Clock()
+    out = feed(merger, clock, range(1, 11))
+    out += feed(merger, clock, range(11, 31, 2))
+    for count in range(12, 26, 2):
+        merger.add(P(count), "RX2", now=clock(0.001))
+    out += feed(merger, clock, range(31, 41)) + settle(merger, clock)
+    counts = [p.packet_count for p, _ in out]
+    assert merger.resets == 0
+    assert counts == sorted(set(counts)) and counts[-1] == 40
+
+
+def test_the_same_packets_from_the_other_radio_are_not_a_reboot():
+    """Both radios hear everything and RX2 delivers its copies in one burst."""
+    def packet(count):
+        p = P(count)
+        p.raw_frame = "$frame %d" % count
+        return p
+
+    merger = PacketMerger()
+    clock = Clock()
+    for count in range(1, 21):
+        merger.add(packet(count), "RX1", now=clock(0.05))
+    assert len(merger.drain(now=clock())) == 20
+    for count in range(1, 21):
+        merger.add(packet(count), "RX2", now=clock(0.001))
+    assert merger.resets == 0 and settle(merger, clock) == []
+
+
+def test_flush_returns_what_a_rebase_released():
+    merger = PacketMerger()
+    clock = Clock()
+    feed(merger, clock, range(1, 99))
+    merger.add(P(100), "RX2", now=clock(0.15))
+    merger.add(P(1, "b"), "RX1", now=clock(0.15))
+    assert [p.packet_count for p, _ in merger.flush()] == [100, 1]

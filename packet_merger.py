@@ -89,6 +89,10 @@ MAX_BUFFER = 256
 #: arrives after its slot was already emitted.
 RECENT_MEMORY = 512
 
+#: How many distinct "old" counts in a row, with nothing new in between, prove a
+#: restart that is too small for :data:`RESET_BACKWARD` to see.
+REBOOT_EVIDENCE = 3
+
 #: A ``packet_count`` this far below what is expected is read as the flight
 #: computer restarting, not as a very late packet.
 RESET_BACKWARD = 64
@@ -131,7 +135,14 @@ class PacketMerger:
         self._next: Optional[int] = None
         #: Recently released counts, for late-duplicate detection.
         self._recent: List[int] = []
-        self._recent_set = set()
+        #: count -> raw frame text of the released packet (None if unknown).
+        self._recent_raw: Dict[int, Any] = {}
+        #: First count of the current run.
+        self._first: Optional[int] = None
+        #: Packets that look like the start of a new run; see _early_reboot().
+        self._suspects: Dict[int, Tuple[Any, str, float]] = {}
+        #: Packets of the old run released by a rebase, for the next drain().
+        self._carry: List[Tuple[Any, str]] = []
 
         # --- counters, all read-only from outside -------------------------
         self.released = 0
@@ -187,15 +198,11 @@ class PacketMerger:
                 "packet_count jumped backwards (%d -> %d): flight computer "
                 "reset? Sequence rebased." % (self._next, count)
             )
-            self._flush_all()
-            # Forget the old run's counts: the new run reuses them, and every
-            # one would otherwise be dropped as a "duplicate" until the new
-            # count passed the old one.
-            self._recent.clear()
-            self._recent_set.clear()
-            self._next = count
+            self._rebase(count)
 
         if count < self._next:
+            if self._early_reboot(count, packet, source, now):
+                return
             # Its slot was already emitted or given up on. Emitting it now
             # would break the ordering guarantee, so it is dropped and counted.
             self.late_drops += 1
@@ -205,7 +212,10 @@ class PacketMerger:
             )
             return
 
-        if count in self._buffer or count in self._recent_set:
+        # The old sequence is still advancing, so nothing restarted.
+        self._suspects.clear()
+
+        if count in self._buffer or count in self._recent_raw:
             # Both radios received the same packet. With alternating firmware
             # this should not happen; keep the first and say so rather than
             # silently overwriting or counting it twice.
@@ -229,7 +239,7 @@ class PacketMerger:
         """Return every packet now safe to emit, in ``packet_count`` order."""
         if now is None:
             now = time.monotonic()
-        out: List[Tuple[Any, str]] = []
+        out, self._carry = self._carry, []
 
         if self._next is None:
             # Start the sequence at the lowest count seen, but only once the
@@ -243,7 +253,7 @@ class PacketMerger:
                        or len(self._buffer) > MAX_BUFFER)
             if not settled:
                 return out
-            self._next = min(self._buffer)
+            self._next = self._first = min(self._buffer)
 
         while self._buffer:
             # The straightforward case: the next one we want is here.
@@ -277,7 +287,8 @@ class PacketMerger:
 
     def flush(self) -> List[Tuple[Any, str]]:
         """Release everything held, ordered.  For shutdown or disconnect."""
-        return self._flush_all()
+        carry, self._carry = self._carry, []
+        return carry + self._flush_all()
 
     # ------------------------------------------------------------------
     # Reporting
@@ -327,7 +338,7 @@ class PacketMerger:
         packet, source, _ = self._buffer.pop(count)
         self.released += 1
         self.per_source[source] = self.per_source.get(source, 0) + 1
-        self._remember(count)
+        self._remember(count, getattr(packet, "raw_frame", None))
         self._pattern.append((count, source))
         if len(self._pattern) > 64:
             del self._pattern[:-64]
@@ -340,11 +351,57 @@ class PacketMerger:
             self._next = counts[-1] + 1
         return out
 
-    def _remember(self, count: int) -> None:
+    def _rebase(self, count: int) -> None:
+        """Start a new run at *count*, keeping what the old run still held."""
+        self._carry += self._flush_all()
+        # Forget the old run's counts: the new run reuses them, and every one
+        # would otherwise be dropped as a "duplicate" until the new count
+        # passed the old one.
+        self._recent.clear()
+        self._recent_raw.clear()
+        self._suspects.clear()
+        self._next = self._first = count
+
+    def _early_reboot(self, count: int, packet: Any, source: str,
+                      now: float) -> bool:
+        """Spot a restart from the packets alone when the count fell only a
+        little; True once *packet* has been taken into a new run.
+
+        A late packet fills a slot that was given up on. A restarted counter
+        instead reuses counts that were already released, with different
+        contents, or goes below where the run began -- and the old sequence
+        stops advancing. :data:`REBOOT_EVIDENCE` of those in a row decides it,
+        and they are then released as the start of the new run.
+        """
+        if count in self._recent_raw:
+            raw = getattr(packet, "raw_frame", None)
+            if raw is not None and raw == self._recent_raw[count]:
+                return False                    # the other radio's copy
+        elif self._first is None or count >= self._first:
+            return False                        # genuinely late
+        self._suspects.setdefault(count, (packet, source, now))
+        if len(self._suspects) < REBOOT_EVIDENCE:
+            return False
+
+        held = self._suspects
+        self._suspects = {}
+        self.resets += 1
+        # All but this one were counted as late when they arrived.
+        self.late_drops -= len(held) - 1
+        self._warn(
+            "packet_count restarted (%d -> %d): flight computer reset? "
+            "Sequence rebased; the %d packets just reported as dropped are kept."
+            % (self._next, min(held), len(held) - 1))
+        self._rebase(min(held))
+        self._buffer.update(held)
+        self.buffered_peak = max(self.buffered_peak, len(self._buffer))
+        return True
+
+    def _remember(self, count: int, raw: Any) -> None:
         self._recent.append(count)
-        self._recent_set.add(count)
+        self._recent_raw[count] = raw
         if len(self._recent) > RECENT_MEMORY:
-            self._recent_set.discard(self._recent.pop(0))
+            self._recent_raw.pop(self._recent.pop(0), None)
 
     def _report_gap(self, first: int, last: int, lost: int) -> None:
         """Hand a confirmed gap to whichever callback the caller supplied.

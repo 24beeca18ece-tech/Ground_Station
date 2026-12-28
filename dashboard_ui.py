@@ -72,7 +72,7 @@ from track_store import TrackStore
 from csv_table_window import CsvTableWindow
 from diagnostics_window import DiagnosticsWindow, RawPacketStrip
 from packet_merger import PacketMerger
-from serial_worker import SerialWorker, list_serial_ports
+from serial_worker import RawCsvClock, SerialWorker, list_serial_ports
 from session_summary_widget import SessionSummaryWidget
 from telemetry_packet import (
     FSM_COLORS,
@@ -1143,9 +1143,12 @@ class Dashboard(QMainWindow):
         # ports: either can be connected, dropped or reconnected without
         # touching the other, which is what the alternating-destination setup
         # requires.
-        self.serial_workers = {rid: SerialWorker(self) for rid in RADIO_IDS}
-        #: RX1 keeps the old attribute name -- it is the uplink radio and the
-        #: one the --port CLI flag and existing call sites address.
+        # They share one raw-CSV clock, because they hear the same vehicle.
+        raw_csv_clock = RawCsvClock()
+        self.serial_workers = {
+            rid: SerialWorker(self, raw_csv_clock) for rid in RADIO_IDS}
+        #: RX1 keeps the old attribute name -- it is the one the --port CLI
+        #: flag and existing call sites address.
         self.serial_worker = self.serial_workers["RX1"]
 
         #: Reassembles the two partial streams into one ordered sequence. All
@@ -1951,7 +1954,8 @@ class Dashboard(QMainWindow):
             "Sends the single byte 'E' inside an XBee 0x10 Transmit Request.\n"
             "The FC fires pin 22 (drogue solenoid) unconditionally on receipt,\n"
             "regardless of flight state or whether the drogue already deployed.\n"
-            "Asks for confirmation first; logs the exact command to the Event Log."
+            "Asks for confirmation first; logs the exact command to the Event Log.\n\n"
+            "Routed through RX1 if connected, otherwise RX2."
         )
         # Stacked, not side by side: this column is ~254 px wide, and two
         # buttons sharing that clip "START TELEMETRY" and "EJECT PAYLOAD".
@@ -2239,9 +2243,8 @@ class Dashboard(QMainWindow):
                 self.on_connection_changed(ok, msg, rid))
             worker.log_message.connect(
                 lambda text, rid=radio_id: self.append_event("%s: %s" % (rid, text)))
-        # Uplink signals from both workers: TX START/STOP may go through either.
-        # EJECT still uses RX1 only; connecting both here costs nothing extra
-        # because command_sent fires only when the worker actually writes bytes.
+        # Uplink signals from both workers: every command goes through RX1 if
+        # it is connected, otherwise RX2.
         for worker in self.serial_workers.values():
             worker.command_sent.connect(self.on_command_sent)
             worker.transmit_status.connect(self.on_transmit_status)
@@ -2974,7 +2977,7 @@ class Dashboard(QMainWindow):
             connected=self.is_connected, stale_after=STALE_AFTER_S,
             rejected=self.rejected_packets,
             api_errors=self.api_frame_errors,
-            rssi_dbm=self.serial_worker.last_rssi_dbm,
+            rssi_dbm=self._best_rssi(),
             radio=self._radio_summary(),
         )
 
@@ -3120,7 +3123,7 @@ class Dashboard(QMainWindow):
 
         # Real RSSI from the radio's own receive frame. None until a frame that
         # carries the field (0x80/0x81) has arrived -- 0x90 has no RSSI byte.
-        rssi = self.serial_worker.last_rssi_dbm
+        rssi = self._best_rssi()
         if rssi is None:
             self.tile_rssi.set_value("--")
             self.tile_rssi.set_level("normal")
@@ -3281,6 +3284,12 @@ class Dashboard(QMainWindow):
     # Rocket telemetry start / stop uplink
     # ------------------------------------------------------------------
 
+    def _best_rssi(self) -> Optional[int]:
+        """Strongest signal among the connected radios, or None."""
+        values = [self.serial_workers[rid].last_rssi_dbm for rid in RADIO_IDS
+                  if self.radio_state[rid]["connected"]]
+        return max((v for v in values if v is not None), default=None)
+
     def _pick_tx_worker(self):
         """Return (SerialWorker, radio_id) for uplink, preferring RX1."""
         for rid in RADIO_IDS:
@@ -3292,11 +3301,13 @@ class Dashboard(QMainWindow):
                         description: str, count: int, interval_ms: int) -> None:
         """Queue *payload* through *worker* exactly *count* times, spaced by
         *interval_ms* ms. Uses QTimer so the GUI thread is never blocked."""
+        def send(idx: int) -> None:
+            label = "%s (%d/%d)" % (description, idx, count)
+            if not worker.send_command(payload, label):
+                self.on_command_sent(False, "%s: link closed" % label)
+
         for i in range(count):
-            QTimer.singleShot(
-                i * interval_ms,
-                lambda idx=i + 1: worker.send_command(
-                    payload, "%s (%d/%d)" % (description, idx, count)))
+            QTimer.singleShot(i * interval_ms, lambda idx=i + 1: send(idx))
 
     def on_tx_start_clicked(self) -> None:
         """Queue TX START (b'A') 3 times, 200 ms apart."""
@@ -3401,17 +3412,22 @@ class Dashboard(QMainWindow):
             self.csv_logger.log_note("EJECT cancelled by operator")
             return
 
+        # Chosen after the dialog: a radio can drop while it is open.
+        worker, radio_id = self._pick_tx_worker()
+
         # Single-byte 'E' — FC handleCommand() strips whitespace, requires
         # exactly one byte; multi-byte payloads like $CMD,EJECT*XX are ignored.
         payload = b"E"
-        queued = self.serial_worker.send_command(payload, "EJECT")
+        queued = (worker is not None
+                  and worker.send_command(payload, "EJECT via %s" % radio_id))
         stamp = datetime.now().isoformat(timespec="milliseconds")
         if not queued:
             self.append_event("EJECT NOT SENT — link closed at %s" % stamp)
             self.csv_logger.log_note("EJECT not sent: link closed")
             return
-        self.append_event("EJECT command queued at %s: b'E'" % stamp)
-        self.csv_logger.log_note("EJECT command queued: b'E'")
+        self.append_event(
+            "EJECT command queued at %s via %s: b'E'" % (stamp, radio_id))
+        self.csv_logger.log_note("EJECT command queued via %s: b'E'" % radio_id)
 
     def on_command_sent(self, ok: bool, detail: str) -> None:
         """Report what actually went out of the serial port."""
@@ -3423,11 +3439,16 @@ class Dashboard(QMainWindow):
             self.csv_logger.log_note("uplink failed: %s" % detail)
 
     def on_transmit_status(self, frame_id: int, status: int) -> None:
-        """0x8B from the radio: did the far end acknowledge?"""
+        """0x8B from our own radio: did the frame go on the air?
+
+        Commands are broadcast, and a broadcast is never acknowledged, so a
+        good status must not be reported as delivery to the vehicle.
+        """
         if status == 0x00:
-            text = "delivered (radio acknowledged)"
+            text = ("transmitted by the ground radio (broadcast: the vehicle "
+                    "does not acknowledge, so confirm from telemetry)")
         else:
-            text = "NOT delivered, status 0x%02X (no ack from the far radio)" % status
+            text = "NOT transmitted, status 0x%02X" % status
         self.append_event("UPLINK STATUS frame_id=%d: %s" % (frame_id, text))
         self.csv_logger.log_note(
             "uplink status frame_id=%d status=0x%02X" % (frame_id, status))
@@ -3520,7 +3541,8 @@ class Dashboard(QMainWindow):
         self._plot_time_offset = 0.0
         self._time_resets = 0
         self.session_start = time.time()
-        self.serial_worker.reset_counters()
+        for worker in self.serial_workers.values():
+            worker.reset_counters()
         self.total_frames = self.valid_packets = self.corrupt_packets = 0
         self.resyncs = 0
         self.rejected_packets = 0

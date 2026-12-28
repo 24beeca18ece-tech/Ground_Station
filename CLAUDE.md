@@ -25,9 +25,12 @@ python packet_sim.py --rate 20 --chaos    # 6% bad checksums, 3% junk, etc.
 # Regenerate the 3D mesh (only needed if the CAD geometry changes)
 pip install gmsh
 python tools/step_to_mesh.py 0.012
+
+# Tests (pip install pytest first; on Windows leave out QT_QPA_PLATFORM)
+QT_QPA_PLATFORM=offscreen python -m pytest tools/ -m "not slow"
 ```
 
-There is no test suite or linter configured; no `pytest`, `ruff`, or `mypy` invocations exist in the project.
+`tools/test_firmware_v1.py` compiles `V1Rocket/V1Rocket.ino` for the PC against small Arduino stubs and is skipped when no C++ compiler is installed. No linter is configured.
 
 ## Architecture
 
@@ -53,13 +56,13 @@ Four separate failure counters: `api_frame_errors` (radio framing), `corrupt_pac
 **Packet class hierarchy** (`telemetry_packet.py`):
 - `TelemetryPacket` — all common fields; every consumer that only needs common data treats packets as this type.
 - `CanSatPacket(TelemetryPacket)` — adds SPS30 particulate fields (pm1_0/pm2_5/pm4_0/pm10), reaction_wheel_rpm, recovery_stage.
-- `RocketPacket(TelemetryPacket)` — adds solenoid_fired, nichrome_fired.
+- `RocketPacket(TelemetryPacket)` — adds solenoid_fired.
 - Auto-detected from field count and PAYLOAD_TYPE token; v1 (19-field, no PAYLOAD_TYPE) is still accepted.
 
 **Wire formats:**
 - v1 (legacy, 19 fields): `$TEAM_ID,TIMESTAMP,...,FSM_STATE*CS`
 - v2 CanSat (26 fields): PAYLOAD_TYPE inserted after TEAM_ID, 6 extra fields after FSM_STATE
-- v2 Rocket (22 fields): same common prefix, 2 extra fields after FSM_STATE
+- v2 Rocket (22 fields): same common prefix, 2 extra fields after FSM_STATE (SOLENOID_FIRED, then one reserved field)
 - Raw-CSV (--raw-csv flag): bare 16-field CSV, no `$`/`*XX`, no checksum — bench-test mode only. **Gyro at indices 4-6, accel at 7-9** (verified against Teensy firmware source Sep 2026; swapping them produces plausible-looking wrong data). GPS altitude and satellite count are absent from this link (sent over a separate LoRa radio).
 
 **CSV schema** (`telemetry_packet.py:CSV_HEADER`): `CSV_HEADER`, `to_csv_row()`, and `_variant_cells()` are coupled. If a field is added, all three must be updated together — a mismatch raises `RuntimeError` at import time.

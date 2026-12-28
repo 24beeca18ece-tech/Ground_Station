@@ -630,7 +630,10 @@ void loop() {
       packetCount++;
       char frame[260];
       size_t n = buildFrame(frame, sizeof(frame));
-      if (n > 0) xbeeSend(XBEE_BCAST, frame, n);
+      // An XBee 3 on 802.15.4 refuses more than 116 payload bytes, and a frame
+      // with a GNSS fix is longer. The ground station rejoins the pieces.
+      for (size_t at = 0; at < n; at += 100)
+        xbeeSend(XBEE_BCAST, frame + at, (n - at < 100) ? n - at : 100);
     }
   }
 

@@ -65,7 +65,15 @@ $TEAM_ID,TIMESTAMP,PACKET_COUNT,ALTITUDE,PRESSURE,TEMP,VOLTAGE,NAV_TIME,
  LAT,LON,NAV_ALT,SATS,ACC_X,ACC_Y,ACC_Z,GYRO_X,GYRO_Y,GYRO_Z,FSM_STATE*CS
 ```
 
-19 comma-separated fields; `CS` is the 2-hex-digit XOR of every byte between
+That is the older 19-field v1 frame, still accepted. The current (v2) frames put
+`CANSAT` or `ROCKET` straight after `TEAM_ID` and add fields after `FSM_STATE`:
+
+| Frame | Fields | Added after `FSM_STATE` |
+|---|---|---|
+| CanSat | 26 | `PM1_0,PM2_5,PM4_0,PM10,REACTION_WHEEL_RPM,RECOVERY_STAGE` |
+| Rocket | 22 | `SOLENOID_FIRED,<reserved>` |
+
+`CS` is the 2-hex-digit XOR of every byte between
 `$` and `*`. FSM states: 0 BOOT, 1 TEST_MODE, 2 LAUNCH_PAD, 3 ASCENT,
 4 DEPLOY, 5 DESCENT, 6 AEROBRAKE_RELEASE, 7 IMPACT.
 
@@ -73,7 +81,8 @@ $TEAM_ID,TIMESTAMP,PACKET_COUNT,ALTITUDE,PRESSURE,TEMP,VOLTAGE,NAV_TIME,
 
 | File | Contents |
 |------|----------|
-| `logs/Flight_<TEAM_ID>.csv` | Every valid packet, with GS receive timestamp and checksum-valid flag. Appended, never truncated. |
+| `logs/Flight_<TEAM_ID>_<YYYY-MM-DD_HHMMSS>.csv` | Every valid packet of one logging session, newest first. START LOGGING always begins a new file. |
+| `logs/Flight_..._.csv.journal` | The same rows, oldest first, appended as they arrive. Removed on a clean exit; if it is still there, the program was killed. |
 | `logs/errors.log` | Every rejected frame (raw bytes + reason) plus session notes. Always written, even with CSV logging off. |
 
 ## Live map

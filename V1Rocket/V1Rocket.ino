@@ -52,6 +52,10 @@ constexpr bool ALLOW_STOP_IN_FLIGHT       = false; // 'B' command refused while 
 const uint8_t XBEE_MAC_RX1[8]             = {0x00, 0x13, 0xA2, 0x00, 0x42, 0x8D, 0xCA, 0x31}; // RX  (COM3)
 const uint8_t XBEE_MAC_RX2[8]             = {0x00, 0x13, 0xA2, 0x00, 0x42, 0xA0, 0x95, 0xF5}; // RX1 (COM7)
 
+// An XBee 3 on 802.15.4 refuses more than 116 payload bytes (status 0x74), and
+// some settings lower that. A telemetry frame with a GNSS fix is ~150.
+constexpr size_t XBEE_MAX_PAYLOAD         = 100;
+
 // --- Reyax RYLR998 LoRa Radio Plan (SX1262 Transceiver) ---
 constexpr uint32_t LORA_BAND_HZ           = 867500000UL; // 867.500 MHz
 constexpr uint8_t  LORA_SF                = 10;
@@ -162,11 +166,14 @@ static uint8_t loraTxMem[512];
 static uint8_t loraRxMem[256];
 static uint8_t gnssRxMem[1024];
 
-#define SD_BUF_SIZE 2048
+// 100 Hz of ~90-byte rows is ~9 KB/s, so this holds about 1.8 s: enough to ride
+// out a slow card between the 500 ms flushes.
+#define SD_BUF_SIZE 16384
 static char sdBuffer[SD_BUF_SIZE];
 static volatile int sdHead = 0, sdTail = 0;
 static File logFile;
 static bool sdActive = false;
+static uint32_t sdRowsDropped = 0;
 
 // Sensor Readings & State
 static float gyroBias[3]       = {0, 0, 0};
@@ -284,24 +291,28 @@ static void feedWatchdog() {
 static void logToSdQueue(const char* str) {
   if (!ENABLE_SD_LOGGING || !sdActive) return;
   size_t len = strlen(str);
+  // Drop the whole row when it does not fit; part of one would corrupt the CSV.
+  size_t used = (size_t)((sdHead - sdTail + SD_BUF_SIZE) % SD_BUF_SIZE);
+  if (len > SD_BUF_SIZE - 1 - used) { sdRowsDropped++; return; }
   for (size_t i = 0; i < len; i++) {
-    int nextHead = (sdHead + 1) % SD_BUF_SIZE;
-    if (nextHead != sdTail) {
-      sdBuffer[sdHead] = str[i];
-      sdHead = nextHead;
-    }
+    sdBuffer[sdHead] = str[i];
+    sdHead = (sdHead + 1) % SD_BUF_SIZE;
   }
 }
 
+// Writes everything queued, in at most two blocks (the ring may wrap).
 static void flushSdQueue() {
   if (!ENABLE_SD_LOGGING || !sdActive || !logFile) return;
-  int bytesWritten = 0;
-  while (sdTail != sdHead && bytesWritten < 512) {
-    logFile.write(sdBuffer[sdTail]);
-    sdTail = (sdTail + 1) % SD_BUF_SIZE;
-    bytesWritten++;
+  int head = sdHead;
+  if (sdTail == head) return;
+  if (head > sdTail) {
+    logFile.write((const uint8_t*)&sdBuffer[sdTail], head - sdTail);
+  } else {
+    logFile.write((const uint8_t*)&sdBuffer[sdTail], SD_BUF_SIZE - sdTail);
+    if (head > 0) logFile.write((const uint8_t*)&sdBuffer[0], head);
   }
-  if (bytesWritten > 0) logFile.flush();
+  sdTail = head;
+  logFile.flush();
 }
 
 static void initSdCard() {
@@ -831,10 +842,18 @@ static bool xbeeSendFrame(const uint8_t* destMac, const char* payload, size_t le
   return true;
 }
 
+// Sends one telemetry frame to one receiver, in as many radio packets as it
+// needs; the ground station rejoins them between '$' and '*'.
 static bool xbeeSend(uint8_t destIndex, const char* payload, size_t len) {
-  uint8_t fid = nextFrameId;
-  frameIdDest[fid] = destIndex;
-  return xbeeSendFrame(destIndex == 0 ? XBEE_MAC_RX1 : XBEE_MAC_RX2, payload, len);
+  size_t packets = (len + XBEE_MAX_PAYLOAD - 1) / XBEE_MAX_PAYLOAD;
+  // All or nothing: half a frame is useless.
+  if ((size_t)XBEE_SERIAL.availableForWrite() < len + 18 * packets) { txDropped++; return false; }
+  for (size_t at = 0; at < len; at += XBEE_MAX_PAYLOAD) {
+    size_t n = (len - at < XBEE_MAX_PAYLOAD) ? len - at : XBEE_MAX_PAYLOAD;
+    frameIdDest[nextFrameId] = destIndex; // before xbeeSendFrame advances it
+    if (!xbeeSendFrame(destIndex == 0 ? XBEE_MAC_RX1 : XBEE_MAC_RX2, payload + at, n)) return false;
+  }
+  return len > 0;
 }
 
 static void noteTxStatus(uint8_t id, uint8_t status) {
@@ -905,6 +924,11 @@ static void handleGcsCommand(const uint8_t* senderMac, const uint8_t* payload, s
       digitalWriteFast(PIN_SOL_DROGUE, LOW);
       droguePulseOffMs = 0;
       if (fsmState < FSM_DEPLOY) { tDeployMs = now; fsmState = FSM_DEPLOY; }
+    } else if (fsmState == FSM_IMPACT) {
+      // Landed: stay LOW. Restoring the hold would leave the coil powered
+      // until the battery is flat.
+      digitalWriteFast(PIN_SOL_DROGUE, LOW);
+      droguePulseOffMs = 0;
     } else {
       // Ground / pad: 1 s test pulse LOW, serviceActuators restores HIGH
       digitalWriteFast(PIN_SOL_DROGUE, LOW);
@@ -942,6 +966,9 @@ static void xbeePoll() {
         st = 0;
         if ((uint8_t)(fsum + b) != 0xFF) { xbeeRxBadCks++; break; }
         xbeeRxFrames++;
+        // Only the first sizeof(fdata) bytes were kept. No command is anywhere
+        // near that long, so a longer frame is not for us.
+        if (flen > sizeof(fdata)) break;
         if (fpos >= 3 && fdata[0] == 0x89) {
           noteTxStatus(fdata[1], fdata[2]);
         } else if (fpos >= 6 && fdata[0] == 0x8B) {
@@ -1182,7 +1209,7 @@ void loop() {
     sensorTick();
 
     if (ENABLE_SD_LOGGING && sdActive) {
-      char csv[128];
+      char csv[160]; // the longest row is ~135 characters
       snprintf(csv, sizeof(csv),
                "%lu,%lu,%u,%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.6f,%.6f,%u,%u\n",
                (unsigned long)now, (unsigned long)packetCount, (unsigned)fsmState,
@@ -1245,7 +1272,7 @@ void loop() {
       Serial.printf("[STAT] t=%lus fsm=%u agl=%.1fm P=%.1fhPa 2S=%.2fV 3S=%.2fV sats=%u | "
                     "tx=%lu drop=%lu okRX1=%lu okRX2=%lu pings=%lu | lora=%lu ready=%u | "
                     "i2cRec=%lu imuF=%lu baroF=%lu xbRec=%lu nmea=%lu/%lu id=%u%u wdt=%d | "
-                    "txOn=%u cmd=%c ok=%lu refused=%lu ign=%lu sd=%d\n",
+                    "txOn=%u cmd=%c ok=%lu refused=%lu ign=%lu sd=%d sdDrop=%lu\n",
                     (unsigned long)(now / 1000UL), (unsigned)fsmState, (double)aglRaw,
                     (double)(baroPa / 100.0f), (double)vbatFC, (double)vbatSol,
                     (unsigned)gSats,
@@ -1259,7 +1286,8 @@ void loop() {
                     (unsigned)imuIdOk, (unsigned)baroIdOk, (int)HAVE_WDT,
                     (unsigned)txEnabled, lastCmd,
                     (unsigned long)cmdAccepted, (unsigned long)cmdRejected,
-                    (unsigned long)cmdIgnored, (int)sdActive);
+                    (unsigned long)cmdIgnored, (int)sdActive,
+                    (unsigned long)sdRowsDropped);
     }
   }
 }

@@ -196,7 +196,10 @@ PHYSICAL_BOUNDS = {
     "VOLTAGE":     (0.0, 20.0, "V"),
     # +/-50 g, expressed in the m/s^2 the packet actually carries.
     "ACCEL":       (-50.0 * G_MS2, 50.0 * G_MS2, "m/s2"),
-    "GYRO":        (-2000.0, 2000.0, "deg/s"),
+    # The LSM6DSO32 is a 2000 deg/s part, but the firmware passes readings up
+    # to 2100 and then subtracts a pad bias of up to 15. A tighter bound here
+    # throws away whole packets, altitude included, in a fast spin.
+    "GYRO":        (-2150.0, 2150.0, "deg/s"),
 }
 
 
