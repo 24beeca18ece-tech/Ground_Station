@@ -30,7 +30,7 @@ python tools/step_to_mesh.py 0.012
 QT_QPA_PLATFORM=offscreen python -m pytest tools/ -m "not slow"
 ```
 
-`tools/test_firmware_v1.py` compiles `V1Rocket/V1Rocket.ino` for the PC against small Arduino stubs and is skipped when no C++ compiler is installed. No linter is configured.
+`tools/test_firmware.py` compiles the flight firmware for the PC against small Arduino stubs and is skipped when no C++ compiler is installed. No linter is configured.
 
 ## Architecture
 

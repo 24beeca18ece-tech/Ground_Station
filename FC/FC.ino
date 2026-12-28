@@ -14,8 +14,8 @@
   UPLINK COMMANDS (single ASCII character via XBee RF data, or "PING"/"$PING"):
     'A' — Start XBee telemetry downlink (absolute, safe to repeat)
     'B' — Stop  XBee telemetry downlink (refused between launch and landing)
-    'E' — Manual drogue eject override (fires pin 22 unconditionally;
-          accepted in any FSM state, even if drogue already fired)
+    'E' — Manual drogue eject override. In flight: releases the drogue at once.
+          On the pad: a 1 s test release, after which the latch is held again
     PING / $PING — Link test; rocket replies with $TEAM_ID,PONG,count,state,V*XX
 
   Commands are accepted on XBee receive frames 0x80 (64-bit), 0x81 (16-bit) and
@@ -633,11 +633,13 @@ static void serviceActuators() {
     mainFireOffMs = 0;
     Serial.println("[ACT] Main solenoid OFF (3 s pulse complete)");
   }
-  // End of GCS-commanded drogue test pulse — drive LOW to release
+  // End of a GCS test pulse: hold the latch again if the vehicle is waiting to
+  // launch or climbing, otherwise leave the coil off.
   if (droguePulseOffMs != 0 && (int32_t)(now - droguePulseOffMs) >= 0) {
-    digitalWriteFast(PIN_SOL_DROGUE, LOW);
+    bool hold = !drogueFired && (fsmState == FSM_PAD || fsmState == FSM_ASCENT);
+    digitalWriteFast(PIN_SOL_DROGUE, hold ? HIGH : LOW);
     droguePulseOffMs = 0;
-    Serial.println("[ACT] Drogue test pulse complete — pin 22 LOW");
+    Serial.println("[ACT] Drogue test pulse complete");
   }
   // Safety: release drogue hold if 45 s pass with no apogee detection
   if (!drogueFired && fsmState == FSM_ASCENT && (now - tLaunchMs > DROGUE_MAX_HOLD_MS)) {
@@ -980,34 +982,36 @@ static void handleCommand(const uint8_t* p, size_t n, const uint8_t* senderMac) 
     cmdAccepted++; lastCmd = 'B'; lastCmdMs = now;
 
   } else if (c == 'E') {
-    // Unconditional GCS eject override, repeatable — fires every time.
+    // GCS eject override, repeatable.
     //
-    // Ground (fsmState <= FSM_PAD): brief 150 ms HIGH pulse then LOW so each
-    // button press creates a physical solenoid click the operator can hear/feel,
-    // allowing the mechanism to be tested multiple times after manual re-latching.
+    // On the pad it is only a test: the latch is released for 1 s and then held
+    // again. The flight state and drogueFired must not change, or the launch and
+    // the release at apogee would never happen.
     //
-    // In flight (fsmState > FSM_PAD): skip the HIGH pulse — never briefly
-    // re-engage the drogue latch mid-flight. Just confirm pin LOW immediately.
+    // In flight: release at once and never re-engage.
     //
     // recordSave intentionally omitted: EEPROM writes during the back-EMF
     // window risk a mid-write reset that corrupts the record.
-    drogueFired = true;
     beepOnce(300);
-    if (fsmState < FSM_ASCENT || fsmState > FSM_MAIN) {
-      // Ground / post-flight: 150 ms HIGH pulse so the solenoid clicks every press
+    if (fsmState == FSM_PAD) {
+      digitalWriteFast(PIN_SOL_DROGUE, LOW);
+      droguePulseOffMs = now + 1000;
+    } else if (!inFlightNow()) {
+      // Not calibrated yet, or landed: the coil is off, so click it on briefly.
       digitalWriteFast(PIN_SOL_DROGUE, HIGH);
-      droguePulseOffMs = now + 150;                // serviceActuators drives LOW after 150 ms
+      droguePulseOffMs = now + 150;
     } else {
-      digitalWriteFast(PIN_SOL_DROGUE, LOW);       // mid-flight: release immediately, no re-engage
+      drogueFired = true;
+      digitalWriteFast(PIN_SOL_DROGUE, LOW);
       droguePulseOffMs = 0;
-    }
-    if (fsmState < FSM_DEPLOY) {
-      tDeployMs = now;
-      fsmState  = FSM_DEPLOY;
+      if (fsmState < FSM_DEPLOY) {
+        tDeployMs = now;
+        fsmState  = FSM_DEPLOY;
+      }
     }
     cmdAccepted++; lastCmd = 'E'; lastCmdMs = now;
-    Serial.printf("[CMD] EJECT — %s pulse, was state %u\n",
-                  fsmState <= FSM_PAD ? "test" : "flight", (unsigned)fsmState);
+    Serial.printf("[CMD] EJECT — %s, state %u\n",
+                  inFlightNow() ? "flight" : "test", (unsigned)fsmState);
 
   } else {
     cmdIgnored++;

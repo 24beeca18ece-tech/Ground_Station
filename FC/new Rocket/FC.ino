@@ -14,8 +14,8 @@
   UPLINK COMMANDS (single ASCII character via XBee RF data, or "PING"/"$PING"):
     'A' — Start XBee telemetry downlink (absolute, safe to repeat)
     'B' — Stop  XBee telemetry downlink (refused between launch and landing)
-    'E' — Manual drogue eject override (fires pin 22 unconditionally;
-          accepted in any FSM state, even if drogue already fired)
+    'E' — Manual drogue eject override. In flight: releases the drogue at once.
+          On the pad: a 1 s test release, after which the latch is held again
     PING / $PING — Link test; rocket replies with $TEAM_ID,PONG,count,state,V*XX
 
   Commands are accepted on XBee receive frames 0x80 (64-bit), 0x81 (16-bit) and
@@ -64,6 +64,10 @@ constexpr bool ALLOW_STOP_IN_FLIGHT       = false;  // 'B' refused between launc
 // CONFIRM these 64-bit addresses against ATSH/ATSL printed on each ground XBee.
 const uint8_t XBEE_MAC_RX1[8]             = {0x00, 0x13, 0xA2, 0x00, 0x42, 0xA0, 0x95, 0xF5}; // RX1 (0013A20042A095F5)
 const uint8_t XBEE_MAC_RX2[8]             = {0x00, 0x13, 0xA2, 0x00, 0x42, 0xA0, 0x96, 0x41}; // RX2 (0013A20042A09641)
+
+// An XBee 3 on 802.15.4 refuses more than 116 payload bytes (status 0x74), and
+// some settings lower that. A telemetry frame with a GNSS fix is ~150.
+constexpr size_t XBEE_MAX_PAYLOAD         = 100;
 
 // --- Reyax RYLR998 LoRa Radio Plan (SX1262 Transceiver) ---
 constexpr uint32_t LORA_BAND_HZ           = 867500000UL; // 867.500 MHz (India 865-867 MHz band)
@@ -629,11 +633,13 @@ static void serviceActuators() {
     mainFireOffMs = 0;
     Serial.println("[ACT] Main solenoid OFF (3 s pulse complete)");
   }
-  // End of GCS-commanded drogue test pulse — drive LOW to release
+  // End of a GCS test pulse: hold the latch again if the vehicle is waiting to
+  // launch or climbing, otherwise leave the coil off.
   if (droguePulseOffMs != 0 && (int32_t)(now - droguePulseOffMs) >= 0) {
-    digitalWriteFast(PIN_SOL_DROGUE, LOW);
+    bool hold = !drogueFired && (fsmState == FSM_PAD || fsmState == FSM_ASCENT);
+    digitalWriteFast(PIN_SOL_DROGUE, hold ? HIGH : LOW);
     droguePulseOffMs = 0;
-    Serial.println("[ACT] Drogue test pulse complete — pin 22 LOW");
+    Serial.println("[ACT] Drogue test pulse complete");
   }
   // Safety: release drogue hold if 45 s pass with no apogee detection
   if (!drogueFired && fsmState == FSM_ASCENT && (now - tLaunchMs > DROGUE_MAX_HOLD_MS)) {
@@ -903,9 +909,18 @@ static bool xbeeSendFrame(const uint8_t* destMac, const char* payload, size_t le
 }
 
 // Round-robin telemetry send — odd packetCount → RX1, even → RX2.
+// Sends one telemetry frame to one receiver, in as many radio packets as it
+// needs; the ground station rejoins them between '$' and '*'.
 static bool xbeeSend(uint8_t destIndex, const char* payload, size_t len) {
-  frameIdDest[nextFrameId] = destIndex;  // map before xbeeSendFrame increments nextFrameId
-  return xbeeSendFrame(destIndex == 0 ? XBEE_MAC_RX1 : XBEE_MAC_RX2, payload, len);
+  size_t packets = (len + XBEE_MAX_PAYLOAD - 1) / XBEE_MAX_PAYLOAD;
+  // All or nothing: half a frame is useless.
+  if ((size_t)XBEE_SERIAL.availableForWrite() < len + 18 * packets) { txDropped++; return false; }
+  for (size_t at = 0; at < len; at += XBEE_MAX_PAYLOAD) {
+    size_t n = (len - at < XBEE_MAX_PAYLOAD) ? len - at : XBEE_MAX_PAYLOAD;
+    frameIdDest[nextFrameId] = destIndex; // before xbeeSendFrame advances it
+    if (!xbeeSendFrame(destIndex == 0 ? XBEE_MAC_RX1 : XBEE_MAC_RX2, payload + at, n)) return false;
+  }
+  return len > 0;
 }
 
 static void noteTxStatus(uint8_t id, uint8_t status) {
@@ -967,33 +982,36 @@ static void handleCommand(const uint8_t* p, size_t n, const uint8_t* senderMac) 
     cmdAccepted++; lastCmd = 'B'; lastCmdMs = now;
 
   } else if (c == 'E') {
-    // Unconditional GCS eject override, repeatable — fires every time.
+    // GCS eject override, repeatable.
     //
-    // Ground (fsmState <= FSM_PAD): brief 150 ms HIGH pulse then LOW so each
-    // button press creates a physical solenoid click the operator can hear/feel,
-    // allowing the mechanism to be tested multiple times after manual re-latching.
+    // On the pad it is only a test: the latch is released for 1 s and then held
+    // again. The flight state and drogueFired must not change, or the launch and
+    // the release at apogee would never happen.
     //
-    // In flight (fsmState > FSM_PAD): skip the HIGH pulse — never briefly
-    // re-engage the drogue latch mid-flight. Just confirm pin LOW immediately.
+    // In flight: release at once and never re-engage.
     //
     // recordSave intentionally omitted: EEPROM writes during the back-EMF
     // window risk a mid-write reset that corrupts the record.
-    drogueFired = true;
     beepOnce(300);
-    if (fsmState <= FSM_PAD) {
-      digitalWriteFast(PIN_SOL_DROGUE, HIGH);      // brief re-energise for test pulse
-      droguePulseOffMs = now + 150;                // serviceActuators drives LOW after 150 ms
+    if (fsmState == FSM_PAD) {
+      digitalWriteFast(PIN_SOL_DROGUE, LOW);
+      droguePulseOffMs = now + 1000;
+    } else if (!inFlightNow()) {
+      // Not calibrated yet, or landed: the coil is off, so click it on briefly.
+      digitalWriteFast(PIN_SOL_DROGUE, HIGH);
+      droguePulseOffMs = now + 150;
     } else {
-      digitalWriteFast(PIN_SOL_DROGUE, LOW);       // flight: release immediately, no re-engage
+      drogueFired = true;
+      digitalWriteFast(PIN_SOL_DROGUE, LOW);
       droguePulseOffMs = 0;
-    }
-    if (fsmState < FSM_DEPLOY) {
-      tDeployMs = now;
-      fsmState  = FSM_DEPLOY;
+      if (fsmState < FSM_DEPLOY) {
+        tDeployMs = now;
+        fsmState  = FSM_DEPLOY;
+      }
     }
     cmdAccepted++; lastCmd = 'E'; lastCmdMs = now;
-    Serial.printf("[CMD] EJECT — %s pulse, was state %u\n",
-                  fsmState <= FSM_PAD ? "test" : "flight", (unsigned)fsmState);
+    Serial.printf("[CMD] EJECT — %s, state %u\n",
+                  inFlightNow() ? "flight" : "test", (unsigned)fsmState);
 
   } else {
     cmdIgnored++;

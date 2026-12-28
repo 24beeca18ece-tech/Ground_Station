@@ -16,7 +16,7 @@
   GCS UPLINK COMMANDS (single ASCII byte via XBee):
     'A' — Start telemetry
     'B' — Stop  telemetry (blocked mid-flight)
-    'E' — Fire drogue solenoid (pin 22) unconditionally
+    'E' — Release the drogue (pin 22); on the pad, a 1 s test release
     "PING" — Link test; replies with PONG
 */
 
@@ -272,9 +272,11 @@ static void serviceActuators() {
     Serial.println("[ACT] Main solenoid OFF");
   }
   if (droguePulseOffMs && (int32_t)(now-droguePulseOffMs)>=0) {
-    digitalWriteFast(PIN_SOL_DROGUE, LOW);
+    // Hold the latch again if waiting to launch or climbing, else coil off.
+    bool hold = !drogueFired && (fsmState==FSM_PAD || fsmState==FSM_ASCENT);
+    digitalWriteFast(PIN_SOL_DROGUE, hold ? HIGH : LOW);
     droguePulseOffMs = 0;
-    Serial.println("[ACT] Drogue test pulse OFF");
+    Serial.println("[ACT] Drogue test pulse done");
   }
 }
 
@@ -499,19 +501,24 @@ static void handleCommand(const uint8_t* p, size_t n, const uint8_t* senderMac) 
     else            Serial.println("[CMD] TX STOP refused — mid-flight");
 
   } else if (c=='E') {
-    // Unconditional drogue eject — fires every click.
-    // On ground: 150 ms HIGH pulse (audible/tactile test).
+    // On the pad this is only a test: 1 s release, then hold again. The flight
+    // state and drogueFired must not change, or the launch and the release at
+    // apogee would never happen.
     // In flight: pin LOW immediately (never re-engage latch mid-flight).
-    drogueFired = true;
     beep(300);
-    if (fsmState<=FSM_PAD) {
+    if (fsmState==FSM_PAD) {
+      digitalWriteFast(PIN_SOL_DROGUE, LOW);
+      droguePulseOffMs = now + 1000;
+    } else if (fsmState<FSM_PAD || fsmState==FSM_IMPACT) {
+      // Not calibrated yet, or landed: the coil is off, so click it on briefly.
       digitalWriteFast(PIN_SOL_DROGUE, HIGH);
       droguePulseOffMs = now + 150;
     } else {
+      drogueFired = true;
       digitalWriteFast(PIN_SOL_DROGUE, LOW);
       droguePulseOffMs = 0;
+      if (fsmState<FSM_DEPLOY) { tDeployMs=now; fsmState=FSM_DEPLOY; }
     }
-    if (fsmState<FSM_DEPLOY) { tDeployMs=now; fsmState=FSM_DEPLOY; }
     Serial.printf("[CMD] EJECT (state=%u)\n",(unsigned)fsmState);
   }
 }

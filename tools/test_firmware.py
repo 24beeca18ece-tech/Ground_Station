@@ -1,14 +1,14 @@
 """
-tools/test_firmware_v1.py
+tools/test_firmware.py
 =========================
 
-Runs V1Rocket/V1Rocket.ino on the PC: the sketch is compiled unchanged against
-small Arduino stubs with a fake clock, fake sensors and a fake SD card, then
+Runs the flight firmware on the PC: V1Rocket.ino in full, and the EJECT logic of
+FC.ino and FC_basic.ino. Each sketch is compiled unchanged against small Arduino stubs with a fake clock, fake sensors and a fake SD card, then
 flown through a short mission. This checks the logic, not the hardware.
 
 Skipped when no C++ compiler (g++ or clang++) is installed.
 
-    python -m pytest tools/test_firmware_v1.py -v
+    python -m pytest tools/test_firmware.py -v
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ using std::isfinite;
 extern uint32_t g_ms;
 extern int g_pin[64];
 inline uint32_t millis() { return g_ms; }
+inline void delay(uint32_t ms) { g_ms += ms; }
 inline void delayMicroseconds(unsigned) {}
 inline void pinMode(int, int) {}
 inline void digitalWrite(int p, int v) { g_pin[p] = v; }
@@ -137,11 +138,12 @@ extern EEPROMClass EEPROM;
 
 DRIVER = r"""
 #include "sketch.inc"
+#include <EEPROM.h>
 uint32_t g_ms = 0; int g_pin[64]; float g_pa = 98000, g_accG = 1; std::string g_sd;
 Port Serial, Serial2, Serial7, Serial8; TwoWire Wire; SDClass SD; EEPROMClass EEPROM;
 
 static void run(uint32_t ms) { for (uint32_t i = 0; i < ms; i++) { g_ms++; loop(); } }
-static void setAgl(float m) { g_pa = 98000.0f * powf(1.0f - m / 44330.0f, 1.0f / BARO_EXPONENT); }
+static void setAgl(float m) { g_pa = 98000.0f * powf(1.0f - m / 44330.0f, 1.0f / 0.190294957f); }
 static void receive(const std::string& body) {
   uint8_t sum = 0;
   Serial2.rx.push_back(0x7E);
@@ -166,7 +168,19 @@ int main(int, char** argv) {
   setup();
   run(5000);
   SAY("pad_state", fsmState); SAY("pad_hold", g_pin[22]);
-  if (what == "pad_eject") {
+  if (what == "eject_then_fly") {
+    // Two pad tests, then a normal flight with no further command.
+    for (int i = 0; i < 2; i++) { command('E'); run(100); SAY("during", g_pin[22]); run(1500); }
+    SAY("after", g_pin[22]); SAY("after_state", fsmState);
+    climbTo(300); SAY("ascent_state", fsmState); SAY("ascent_hold", g_pin[22]);
+    for (float h = 300; h >= 250; h -= 1) { setAgl(h); run(20); }
+    SAY("apogee_state", fsmState); SAY("apogee_pin", g_pin[22]);
+    land(250); SAY("landed_state", fsmState);
+    command('E'); run(3000); SAY("landed_pin", g_pin[22]);
+  } else if (what == "launch_during_test") {
+    command('E'); run(300); climbTo(300);
+    SAY("ascent_state", fsmState); SAY("ascent_hold", g_pin[22]);
+  } else if (what == "pad_eject") {
     command('E'); run(100); SAY("during", g_pin[22]);
     run(1500); SAY("after", g_pin[22]);
   } else if (what == "flight") {
@@ -178,6 +192,7 @@ int main(int, char** argv) {
     climbTo(300); command('E'); run(50);
     SAY("state", fsmState); SAY("pin", g_pin[22]);
     run(3000); SAY("after", g_pin[22]);
+#ifdef SKETCH_V1
   } else if (what == "sd") {
     gLat = -89.123456; gLon = -179.123456;
     g_sd.clear(); run(20000); fputs(g_sd.c_str(), stdout);
@@ -198,20 +213,19 @@ int main(int, char** argv) {
     }
     SAY("bad", xbeeRxBadCks); SAY("frames", xbeeRxFrames); SAY("ignored", cmdIgnored);
     command('B'); run(5); SAY("tx", txEnabled);
+#endif
   }
 }
 """
 
 
-@pytest.fixture(scope="module")
-def firmware(tmp_path_factory):
-    build = tmp_path_factory.mktemp("firmware")
+def compile_sketch(build, sketch, *flags):
     for name, text in {"Arduino.h": ARDUINO_H, "Wire.h": WIRE_H, "SD.h": SD_H,
                        "EEPROM.h": EEPROM_H, "SPI.h": "", "main.cpp": DRIVER}.items():
         (build / name).write_text(text)
-    shutil.copy(os.environ.get("V1_SKETCH", SKETCH), build / "sketch.inc")
+    shutil.copy(sketch, build / "sketch.inc")
     exe = build / "v1.exe"
-    base = [CXX, "-std=c++17", "-O1", "-g", "-w", "-I", str(build),
+    base = [CXX, "-std=c++17", "-O1", "-g", "-w", *flags, "-I", str(build),
             str(build / "main.cpp"), "-o", str(exe)]
     # The sanitizer turns an out-of-bounds read into a failure. MinGW has none.
     sanitized = base + ["-fsanitize=address,undefined", "-fno-sanitize-recover"]
@@ -228,6 +242,18 @@ def firmware(tmp_path_factory):
     return run
 
 
+@pytest.fixture(scope="module")
+def firmware(tmp_path_factory):
+    return compile_sketch(tmp_path_factory.mktemp("v1"), SKETCH, "-DSKETCH_V1")
+
+
+@pytest.fixture(scope="module", params=["V1Rocket/V1Rocket.ino", "FC/FC.ino",
+                                        "FC/FC_basic.ino"])
+def any_firmware(request, tmp_path_factory):
+    return compile_sketch(tmp_path_factory.mktemp("any"),
+                          os.path.join(os.environ.get("SKETCH_ROOT", ROOT), request.param))
+
+
 def values(text):
     return {k: int(v) for k, v in
             (line.split("=") for line in text.splitlines() if "=" in line)}
@@ -237,6 +263,24 @@ def test_eject_on_the_pad_is_a_one_second_test_pulse(firmware):
     got = values(firmware("pad_eject"))
     assert (got["pad_state"], got["pad_hold"]) == (2, 1)
     assert (got["during"], got["after"]) == (0, 1)
+
+
+def test_a_pad_eject_test_does_not_spoil_the_flight(any_firmware):
+    got = values(any_firmware("eject_then_fly"))
+    assert (got["during"], got["after"], got["after_state"]) == (0, 1, 2)
+    assert (got["ascent_state"], got["ascent_hold"]) == (3, 1)
+    assert got["apogee_state"] > 3 and got["apogee_pin"] == 0
+    assert (got["landed_state"], got["landed_pin"]) == (7, 0)
+
+
+def test_a_launch_during_the_pad_test_gets_its_hold_back(any_firmware):
+    got = values(any_firmware("launch_during_test"))
+    assert (got["ascent_state"], got["ascent_hold"]) == (3, 1)
+
+
+def test_eject_in_flight_works_on_every_firmware(any_firmware):
+    got = values(any_firmware("flight_eject"))
+    assert (got["state"], got["pin"], got["after"]) == (4, 0, 0)
 
 
 def test_eject_after_landing_leaves_the_solenoid_off(firmware):
